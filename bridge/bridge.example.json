@@ -1,0 +1,28 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "token": "<RANDOM_48_HEX>",
+  "node_exe": "C:\\Program Files\\nodejs\\node.exe",
+  "dsh_bin": "C:\\Users\\<USER>\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js",
+  "key_file": "<PLUGIN_DIR>\\.runtime\\deepseek.key",
+  "workspace": "C:\\Users\\<USER>\\Desktop",
+  "dsh_home": "C:\\Users\\<USER>\\.dsh",
+  "timeout_sec": 600,
+  "read_timeout_sec": 180,
+  "inline_wait_sec": 95,
+  "queue_limit": 2,
+  "audit_file": "<PLUGIN_DIR>\\.runtime\\agent-runs.jsonl",
+  "log_file": "<PLUGIN_DIR>\\.runtime\\bridge.log",
+  "deny_patterns": [
+    "rm -rf /",
+    "mkfs",
+    "dd if=",
+    ":(){",
+    "iptables -F",
+    "systemctl stop sshd",
+    "shutdown",
+    "poweroff",
+    "reboot",
+    "format c:"
+  ]
+}

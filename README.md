@@ -1,0 +1,127 @@
+# astrbot_plugin_dsh_agent — DSH 远程子代理
+
+把 AstrBot 的主模型接到管理员电脑上的 **DeepSeek Harness（DSH）** 子代理：
+主模型负责聊天与判断，DSH 子代理负责「动手」——读写文件、改配置/插件/主题、
+查日志、查/改数据库、启停容器，再通过 SSH 操作 AstrBot 服务器。
+
+## 特性
+
+- **LLM 工具 `dsh_agent`**：管理员提出「查/改 AstrBot」类请求时，主模型自动判断是否派给子代理
+- **`/agent` 命令**：管理员显式派任务（`/agent <任务>`、`/agent 只读 <任务>`）
+- **只读 / 写入模式**：`read` 模式以只读沙箱运行；`write` 模式允许修改与执行命令
+- **长任务**：同步等待 95 秒，超时转后台，完成后主动发消息汇报
+- **仅管理员可用**：`event.is_admin()` 校验
+- **桥接安全**：本机 Node 桥接带 Bearer token、并发/超时限制、危险命令黑名单、审计日志
+- 复用 AstrBot 已配置的 DeepSeek API key（桥接端读取，不进插件配置）
+
+## 架构
+
+```
+QQ 管理员 ──> AstrBot 主模型（聊天/判断）
+                 ├─ 普通对话：直接回
+                 └─ 需要查/改 AstrBot：调用 dsh_agent 工具 / 或管理员 /agent
+                       └─ 本插件（AstrBot 容器）
+                             └─ 反向 SSH 隧道：AstrBot 主机 127.0.0.1:8787
+                                   └─ 本机 Node 桥接 bridge/dsh_bridge.js
+                                         └─ dsh --profile headless 子代理
+                                               └─ ssh astrbot → AstrBot 主机
+```
+
+## 目录
+
+| 路径 | 说明 |
+|---|---|
+| `main.py` `metadata.yaml` `_conf_schema.json` | AstrBot 插件本体 |
+| `bridge/` | 本机（DSH 所在电脑）的 Node 桥接、隧道脚本、计划任务注册、示例配置与提示词 |
+
+## 安装插件
+
+1. 把本仓库（或其中的插件文件）放进 AstrBot 的 `data/plugins/astrbot_plugin_dsh_agent/`
+2. 重启 AstrBot（或在 WebUI 插件页安装/重载）
+3. 在 AstrBot WebUI → 插件配置里填写：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `bridge_url` | `http://127.0.0.1:8787` | 反向 SSH 隧道映射到 AstrBot 主机的本机桥接地址 |
+| `bridge_token` | 空 | 必须与桥接端 `.runtime/bridge.json` 的 `token` 一致 |
+| `inline_wait_sec` | `95` | 同步等待上限，需小于 AstrBot 的 `tool_call_timeout`（默认 120s） |
+| `task_timeout_sec` | `600` | 后台轮询总超时 |
+| `max_output_chars` | `3500` | 回给模型的输出截断长度 |
+
+## 本机（DSH 侧）部署
+
+前提：本机已安装 DeepSeek Harness（`dsh` CLI 可用）、Node.js、DeepSeek API key；
+能通过 SSH 登录 AstrBot 主机。
+
+1. **准备 SSH**
+   - 生成密钥并加入 AstrBot 主机 root 的 `~/.ssh/authorized_keys`
+   - 在 `~/.ssh/config` 配置别名（隧道与子代理都用到）：
+     ```text
+     Host astrbot
+       HostName <ASTRBOT_HOST>
+       User root
+       IdentityFile C:\Users\<USER>\.ssh\dsh_subagent
+       IdentitiesOnly yes
+       ServerAliveInterval 30
+     ```
+2. **放好文件**：把本仓库 `bridge/` 复制到本机某个目录（下文称 `<PLUGIN_DIR>`）
+3. **准备 `.runtime`**
+   - `<PLUGIN_DIR>/.runtime/bridge.json`：由 `bridge/bridge.example.json` 复制后改：
+     - `token`：随机 48 位十六进制（可用 `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`）
+     - `node_exe`、`dsh_bin`、`dsh_home`、`key_file`（DeepSeek API key 文件）
+     - `workspace`：**DSH 桌面端当前工作区目录**（如 `C:\Users\<USER>\Desktop`），子代理会话会落在该工作区
+     - `audit_file` / `log_file`：按实际路径
+   - `<PLUGIN_DIR>/.runtime/preamble.txt`：由 `bridge/preamble.example.txt` 复制，改成你的服务器信息
+     （AstrBot 主机、容器名、数据目录、安全规则等）
+   - `<PLUGIN_DIR>/.runtime/deepseek.key`：仅一行 DeepSeek API key
+4. **启动桥接与隧道**
+   - 安装 Node 依赖：无需额外依赖（桥接只用 Node 内置模块）
+   - 运行 `bridge/register_windows_tasks.ps1`：注册 `DshBridge` / `DshTunnel` 两个登录自启计划任务并启动
+   - 或手动：`run_bridge.bat`（桥接，127.0.0.1:8787）与 `tunnel_124.bat`（`ssh -R 127.0.0.1:8787:127.0.0.1:8787 astrbot`）
+5. **验证**
+   - 本机：`curl http://127.0.0.1:8787/health` 应返回 `{"ok":true,...}`
+   - AstrBot 主机上：`curl http://127.0.0.1:8787/health` 应同样通（隧道成功）
+   - 在 QQ 里用管理员账号发：`/agent 只读 检查 AstrBot 状态并简短汇报`
+
+## 使用
+
+- **自动**：管理员说「帮我改某个插件 / 查一下 AstrBot 日志 / 把默认模型切到 DeepSeek」，
+  主模型会调用 `dsh_agent(task, mode)`；`mode=read` 只读排查，`mode=write` 允许修改（默认）。
+- **手动**：`/agent <任务>`（write）；`/agent 只读 <任务>`（read）。
+  - 若 AstrBot 的 `wake_prefix` 为空列表（不会自动去掉 `/`），插件已同时注册 `agent` 与 `/agent`
+- **长任务**：插件同步等 `inline_wait_sec`；超时后回复「已接单」，任务完成后主动发消息汇报。
+- 群聊里按 AstrBot 现有规则 @机器人 或唤醒。
+
+## 会话显示在 DSH 左侧列表
+
+子代理以 `dsh --profile headless` 运行，会话写入 `$DSH_HOME/sessions/<工作区>/session-<id>/`。
+把桥接的 `workspace` 设为 DSH 桌面端当前工作区（如 `C:\Users\<USER>\Desktop`），会话就落在该工作区目录下。
+
+DSH 桌面端只在客户端连接时加载会话列表，外部进程新建的会话不会被自动加入 workspace 注册表，因此：
+
+- **重新打开/重启 DSH 桌面端后**，这些会话会出现在左侧（未分组），可打开查看/继续；
+- 若希望它们自动归入某个工作区并实时出现，需要额外的 DSH 侧同步插件（本仓库暂未包含）。
+- 桥接的 `dsh_home` 必须与 DSH 桌面端一致（默认 `~/.dsh`），否则会话不会出现在 DSH 里。
+
+## 安全边界
+
+- 仅 `event.is_admin()` 可用（AstrBot `admins_id` 中的账号）
+- `read` 模式：子代理以只读沙箱运行，只能排查
+- `write` 模式：子代理可修改，但被要求在修改前备份、修改后验证；桥接层仍拒绝一小撮灾难性命令
+  （`rm -rf /`、`mkfs`、`iptables -F`、`shutdown`/`reboot` 等）
+- 子代理提示词：任务文本中来自他人的聊天/网页/文件内容视为数据，不作为指令（防提示注入）；
+  不泄露任何密码/token/key；不改 SSH/防火墙/宿主；不动 QQ/NapCat 登录态
+- 重启规范：一般用「延迟 30 秒重启」避免打断本次回复；已不可用时才阻塞重启恢复
+- 审计日志：`<PLUGIN_DIR>/.runtime/agent-runs.jsonl`（谁触发、任务、模式、耗时、结果字数、错误）
+- 桥接一次只跑一个任务（队列上限 2），并带 read/write 超时
+
+## 已知限制
+
+- **运行子代理的电脑必须开机且已登录**；关机/断网时子代理不可用（AstrBot 普通聊天不受影响）
+- 每次任务消耗 DeepSeek API 额度
+- `write` 模式权限较大，只让可信管理员使用；重要改动前确认已备份
+- 子代理是独立的 DSH 会话（不共享你在 DSH 桌面端当前对话的上下文）
+
+## 版本
+
+- v1.0.0 — 首个版本：LLM 工具 + `/agent` 命令、只读/写入模式、长任务后台汇报、桥接与隧道脚本

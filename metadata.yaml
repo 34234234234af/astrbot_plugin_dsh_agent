@@ -1,0 +1,13 @@
+name: astrbot_plugin_dsh_agent
+display_name: DSH 远程子代理
+desc: 把 AstrBot 的主模型接到管理员的 DeepSeek Harness 子代理：管理员提出“查/改 AstrBot”类请求时，主模型自动调用 dsh_agent 工具派给子代理执行（读写文件、改配置/插件/主题、查日志、查改数据库、启停容器等）；也可用 /agent 命令手动派任务。仅管理员可用，带只读/写入模式区分。
+help: |
+  配置：在插件配置里填 bridge_url（默认 http://127.0.0.1:8787）和 bridge_token（与本机 DSH 桥接一致）。
+  用法：
+    /agent <任务描述>       管理员显式派任务（write 模式；本机 wake_prefix 为空，也支持不带斜杠的 agent <任务>）
+    /agent 只读 <任务描述>  只读模式（不能改）
+  主模型自动判断：管理员说“帮我改插件/查日志/改配置”等，会调用 dsh_agent 工具。
+  仅管理员（AstrBot admins_id）可用；子代理运行在管理员本机，通过 SSH 操作 AstrBot 服务器。
+version: v1.0.0
+author: dsh
+repo: https://github.com/34234234234af/astrbot_plugin_dsh_agent
