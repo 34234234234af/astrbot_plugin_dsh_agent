@@ -11,29 +11,53 @@ AstrBot 服务器（读写文件、改配置/插件/主题、查日志、查改�
 
 链路：AstrBot 插件（124）→ 本机桥接（经反向 SSH 隧道映射到 124 的
 127.0.0.1:8787）→ dsh headless 子代理 → ssh astrbot → 124。
+
+文件回传：子代理把生成物保存到 AstrBot 数据目录的 ``generated/<任务>/``
+下（宿主机 ``/home/server/astrbot/generated/``）；任务完成后插件从输出里
+识别这些路径，把本次任务期间新生成/修改的图片、视频、文档自动发到会话里。
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 import time
 
 import httpx
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.message_components import File as FileComp
+from astrbot.api.message_components import Image as ImageComp
+from astrbot.api.message_components import Video as VideoComp
 from astrbot.api.star import Context, Star, register
 from astrbot.core.star.filter.command import GreedyStr
 
 PLUGIN_NAME = "astrbot_plugin_dsh_agent"
 LOG_TAG = "[dsh_agent]"
 
+# Subagent outputs live under the AstrBot data dir (host /home/server/astrbot
+# is mounted at /AstrBot/data inside the container).
+DATA_ROOT = "/AstrBot/data"
+GENERATED_ROOT = DATA_ROOT + "/generated"
+HOST_PREFIX = "/home/server/astrbot"
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
+FILE_EXTS = {
+    ".pdf", ".zip", ".7z", ".rar", ".docx", ".doc", ".xlsx", ".xls",
+    ".pptx", ".ppt", ".txt", ".md", ".csv", ".mp3", ".wav", ".ogg", ".flac",
+}
+PATH_RE = re.compile(
+    r"(?:/home/server/astrbot|/AstrBot/data)/[A-Za-z0-9][A-Za-z0-9._/\-]*"
+)
+
 
 @register(
     PLUGIN_NAME,
     "dsh",
     "DSH 远程子代理：管理员可让 DeepSeek Harness 子代理操作 AstrBot 服务器",
-    "1.0.0",
+    "1.1.0",
 )
 class DshAgentPlugin(Star):
     def __init__(self, context: Context, config=None):
@@ -56,10 +80,36 @@ class DshAgentPlugin(Star):
         return {"Authorization": "Bearer " + str(self._cfg("bridge_token", ""))}
 
     def _max_chars(self) -> int:
+        """Max chat-visible chars: keep group replies short by default."""
+        raw = self._cfg("reply_max_chars", None)
+        if raw is None:
+            raw = self._cfg("max_output_chars", 600)
         try:
-            return max(200, int(self._cfg("max_output_chars", 3500)))
+            return max(80, min(4000, int(raw)))
         except Exception:
-            return 3500
+            return 600
+
+    def _max_files(self) -> int:
+        try:
+            return max(0, min(12, int(self._cfg("max_files", 6))))
+        except Exception:
+            return 6
+
+    def _max_file_bytes(self) -> int:
+        try:
+            return max(1, int(self._cfg("max_file_mb", 30))) * 1024 * 1024
+        except Exception:
+            return 30 * 1024 * 1024
+
+    def _media_base_url(self) -> str:
+        base = str(self._cfg("media_base_url", "") or "").strip()
+        if not base:
+            try:
+                cfg = self.context.get_config()
+                base = str(cfg.get("callback_api_base", "") or "").strip()
+            except Exception:
+                base = ""
+        return base.rstrip("/")
 
     @staticmethod
     def _is_admin(event: AstrMessageEvent) -> bool:
@@ -87,13 +137,12 @@ class DshAgentPlugin(Star):
         status = data.get("status")
         output = (data.get("output") or "").strip()
         error = (data.get("error") or "").strip()
-        task_id = data.get("task_id", "")
         elapsed = data.get("elapsed", 0)
         if status == "done":
             body = output or "（子代理未返回文本）"
-            return f"✅ 子代理完成（{elapsed}s，{task_id}）\n{self._truncate(body)}"
+            return f"✅ 完成（{elapsed}s）\n{self._truncate(body)}"
         detail = error or output or "未知错误"
-        return f"⚠️ 子代理失败（{task_id}）\n{self._truncate(detail, 1200)}"
+        return f"⚠️ 子代理失败\n{self._truncate(detail, min(400, self._max_chars()))}"
 
     async def _post_run(self, event: AstrMessageEvent, task: str, mode: str) -> dict:
         wait = float(self._cfg("inline_wait_sec", 95))
@@ -138,12 +187,124 @@ class DshAgentPlugin(Star):
         except Exception as exc:
             return f"\n⚠️ 自检：AstrBot WebUI 不可达（{type(exc).__name__}）——请确认服务是否已恢复"
 
+    # -------------------------------------------------------- generated files
+    def _map_generated_path(self, raw: str) -> str | None:
+        """Map an output path to a container path inside generated/."""
+        raw = raw.rstrip(".,;:")
+        if raw.startswith(HOST_PREFIX + "/"):
+            local = DATA_ROOT + raw[len(HOST_PREFIX):]
+        elif raw.startswith(DATA_ROOT + "/"):
+            local = raw
+        else:
+            return None
+        try:
+            real = os.path.realpath(local)
+            root = os.path.realpath(GENERATED_ROOT)
+        except OSError:
+            return None
+        if not (real == root or real.startswith(root + os.sep)):
+            return None
+        return real
+
+    def _extract_generated_files(self, text: str, started_at: float) -> list[str]:
+        """Find files created/modified during this task under generated/."""
+        out: list[str] = []
+        seen: set[str] = set()
+        limit = self._max_files()
+        if limit <= 0:
+            return out
+        max_bytes = self._max_file_bytes()
+        for match in PATH_RE.finditer(text or ""):
+            path = self._map_generated_path(match.group(0))
+            if not path or path in seen or not os.path.isfile(path):
+                continue
+            ext = os.path.splitext(path)[1].lower()
+            if ext not in IMAGE_EXTS | VIDEO_EXTS | FILE_EXTS:
+                continue
+            try:
+                size = os.path.getsize(path)
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if size <= 0 or size > max_bytes or mtime < started_at - 15:
+                continue
+            seen.add(path)
+            out.append(path)
+            if len(out) >= limit:
+                break
+        return out
+
+    async def _file_url(self, path: str) -> str | None:
+        """Register a file with AstrBot's token file service and return its URL."""
+        base = self._media_base_url()
+        if not base:
+            return None
+        try:
+            from astrbot.core import file_token_service
+
+            token = await file_token_service.register_file(
+                path, timeout=900, single_use=False
+            )
+        except Exception as exc:
+            logger.warning("%s register file url failed: %s", LOG_TAG, exc)
+            return None
+        return f"{base}/api/file/{token}"
+
+    async def _send_generated_files(self, umo: str, files: list[str]) -> list[str]:
+        """Send files to the session: images as base64, video/files as URL."""
+        sent: list[str] = []
+        for path in files:
+            name = os.path.basename(path)
+            ext = os.path.splitext(path)[1].lower()
+            try:
+                if ext in IMAGE_EXTS:
+                    comp = ImageComp.fromFileSystem(path)
+                elif ext in VIDEO_EXTS:
+                    url = await self._file_url(path)
+                    if not url:
+                        logger.warning(
+                            "%s skip video %s: set media_base_url (or callback_api_base)",
+                            LOG_TAG, name,
+                        )
+                        continue
+                    comp = VideoComp(file=url)
+                else:
+                    url = await self._file_url(path)
+                    if not url:
+                        logger.warning(
+                            "%s skip file %s: set media_base_url (or callback_api_base)",
+                            LOG_TAG, name,
+                        )
+                        continue
+                    comp = FileComp(name=name, url=url)
+                ok = await self.context.send_message(umo, MessageChain(chain=[comp]))
+                if ok:
+                    sent.append(name)
+                    await asyncio.sleep(0.6)
+                else:
+                    logger.warning("%s send file %s: no matching platform", LOG_TAG, name)
+            except Exception as exc:
+                logger.warning("%s send file %s failed: %s", LOG_TAG, name, exc)
+        return sent
+
+    async def _deliver_generated(
+        self, umo: str, data: dict, started_at: float, text: str
+    ) -> str:
+        files = self._extract_generated_files(str(data.get("output") or ""), started_at)
+        if not files:
+            return text
+        sent = await self._send_generated_files(umo, files)
+        if sent:
+            return text + "\n📎 已自动发送本次生成的文件：" + "、".join(sent)
+        return text
+
     async def _run(self, event: AstrMessageEvent, task: str, mode: str) -> str:
         mode = (
             "read"
             if str(mode).strip().lower() in ("read", "readonly", "read-only", "只读")
             else "write"
         )
+        started_at = time.time()
         try:
             data = await self._post_run(event, task, mode)
         except Exception as exc:
@@ -154,23 +315,28 @@ class DshAgentPlugin(Star):
             )
         if data.get("pending") or data.get("status") in ("queued", "running"):
             task_id = data.get("task_id", "")
-            self._spawn_followup(event, task_id)
-            return (
-                f"⏳ 子代理已接单（{task_id}），任务仍在运行；完成后我会在这里汇报结果。"
-            )
+            self._spawn_followup(event, task_id, started_at, mode)
+            return "⏳ 任务运行中，完成后在这里汇报结果。"
         text = self._format(data)
         if mode == "write" and data.get("status") == "done":
             text += await self._health_note()
+            text = await self._deliver_generated(
+                event.unified_msg_origin, data, started_at, text
+            )
         return text
 
-    def _spawn_followup(self, event: AstrMessageEvent, task_id: str) -> None:
+    def _spawn_followup(
+        self, event: AstrMessageEvent, task_id: str, started_at: float, mode: str
+    ) -> None:
         umo = event.unified_msg_origin
         logger.info("%s spawn followup %s umo=%s", LOG_TAG, task_id, umo)
-        task = asyncio.create_task(self._followup(umo, task_id))
+        task = asyncio.create_task(self._followup(umo, task_id, started_at, mode))
         self._bg.add(task)
         task.add_done_callback(self._bg.discard)
 
-    async def _followup(self, umo: str, task_id: str) -> None:
+    async def _followup(
+        self, umo: str, task_id: str, started_at: float, mode: str
+    ) -> None:
         try:
             data = await self._poll_task(task_id)
             logger.info(
@@ -179,6 +345,8 @@ class DshAgentPlugin(Star):
             text = self._format(data)
             if data.get("status") == "done":
                 text += await self._health_note()
+                if mode == "write":
+                    text = await self._deliver_generated(umo, data, started_at, text)
             ok = await self.context.send_message(umo, MessageChain().message(text))
             logger.info("%s followup send %s ok=%s", LOG_TAG, task_id, ok)
         except Exception as exc:
@@ -189,11 +357,14 @@ class DshAgentPlugin(Star):
     async def dsh_agent(
         self, event: AstrMessageEvent, task: str, mode: str = "write"
     ) -> str:
-        """调用 DSH 远程子代理（DeepSeek Harness）在 AstrBot 服务器上执行任务：读写文件、改配置/插件/主题、查日志、查改数据库、启停容器、排查故障等。仅管理员可用。
+        """调用 DSH 远程子代理（DeepSeek Harness）在 AstrBot 服务器上执行任务：读写文件、改配置/插件/主题、查日志、查数据库、启停容器、生成图片/视频/文档/PPT/代码等。仅管理员可用。
 
         Args:
             task(string): 完整任务描述：目标、相关路径/服务名、验收标准。一次只派一件明确的事。
             mode(string): read=只读排查（不能改）；write=允许修改与执行命令（默认 write）。
+
+        拿到工具结果后，回复管理员要非常简短（1–3 行、≤200 字）：只给结果/产物路径或附件，
+        再附 1–2 条必要注意事项；不要复述子代理的完整报告，不要贴长日志或大段代码（除非管理员明确要求）。
         """
         if not self._is_admin(event):
             return "拒绝：DSH 子代理仅管理员可用。"

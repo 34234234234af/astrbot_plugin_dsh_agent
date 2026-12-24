@@ -1,36 +1,28 @@
-# Register the Windows scheduled tasks that keep the DSH bridge and the
-# reverse SSH tunnel alive. Run once as the logged-in user.
+# Register the logon task that runs dsh_agent_keeper.js (hidden, no console).
 # Prerequisite: ~/.ssh/config has a `Host astrbot` entry (HostName/User/IdentityFile).
 #
-# Bridge and tunnel run through launch_hidden.vbs (WScript hidden window), so
-# no console window is visible for anyone to close, and both .bat files
-# restart their process automatically when it exits. A separate watchdog task
-# (every minute) checks http://127.0.0.1:8787/health locally and from the
-# AstrBot host, and restarts the bridge/tunnel if either is down.
+# Behavior: while DSH (DeepSeek Harness.exe) is running, the keeper keeps the
+# bridge and reverse SSH tunnel alive; when DSH closes it stops both, and when
+# DSH opens again it starts them. Nothing runs while DSH is closed, and there
+# are no periodic console flashes (the keeper runs hidden via wscript;
+# bridge/tunnel children are spawned with windowsHide).
+#
+# The old DshBridge / DshTunnel / DshWatchdog tasks are removed.
 $root = $PSScriptRoot
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
   -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable `
   -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
 
-foreach ($pair in @(@('DshBridge', 'run_bridge.bat'), @('DshTunnel', 'tunnel_124.bat'))) {
-  $task = $pair[0]
-  $bat = Join-Path $root $pair[1]
-  $arg = '//B //Nologo "' + (Join-Path $root 'launch_hidden.vbs') + '" "' + $bat + '"'
-  $action = New-ScheduledTaskAction -Execute 'C:\Windows\System32\wscript.exe' -Argument $arg -WorkingDirectory $root
-  Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger `
-    -Settings $settings -User $env:USERNAME -RunLevel Limited -Force | Out-Null
+foreach ($old in 'DshBridge', 'DshTunnel', 'DshWatchdog') {
+  Unregister-ScheduledTask -TaskName $old -Confirm:$false -ErrorAction SilentlyContinue
 }
 
-$watchTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
-  -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
-$watchSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-  -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -MultipleInstances IgnoreNew -StartWhenAvailable
-$watchAction = New-ScheduledTaskAction -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' `
-  -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$root\watchdog.ps1`"" -WorkingDirectory $root
-Register-ScheduledTask -TaskName 'DshWatchdog' -Action $watchAction -Trigger $watchTrigger `
-  -Settings $watchSettings -User $env:USERNAME -RunLevel Limited -Force | Out-Null
+$bat = Join-Path $root 'run_keeper.bat'
+$arg = '//B //Nologo "' + (Join-Path $root 'launch_hidden.vbs') + '" "' + $bat + '"'
+$action = New-ScheduledTaskAction -Execute 'C:\Windows\System32\wscript.exe' -Argument $arg -WorkingDirectory $root
+Register-ScheduledTask -TaskName 'DshKeeper' -Action $action -Trigger $trigger `
+  -Settings $settings -User $env:USERNAME -RunLevel Limited -Force | Out-Null
 
-Start-ScheduledTask -TaskName 'DshBridge'
-Start-ScheduledTask -TaskName 'DshTunnel'
-Write-Host 'DshBridge, DshTunnel (hidden, auto-restart) and DshWatchdog registered and started.'
+Start-ScheduledTask -TaskName 'DshKeeper'
+Write-Host 'DshKeeper registered (hidden, tied to DSH lifecycle) and started.'

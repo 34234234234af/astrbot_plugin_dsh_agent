@@ -24,10 +24,28 @@
     "default": 600,
     "hint": "后台轮询最多等待多久。"
   },
-  "max_output_chars": {
-    "description": "回复最大字符数",
+  "reply_max_chars": {
+    "description": "回复最大字符数（群聊里保持简短）",
     "type": "int",
-    "default": 3500,
-    "hint": "子代理输出超过此长度会被截断，避免刷屏。"
+    "default": 600,
+    "hint": "子代理输出超过此长度会被截断，避免在群里刷屏；默认 600 字。需要完整内容时可在任务里明确要求，或临时调大。"
+  },
+  "max_files": {
+    "description": "自动回传文件数上限",
+    "type": "int",
+    "default": 6,
+    "hint": "每次任务结束后，最多自动发送几个本次生成/修改的图片/视频/文档（只限 AstrBot 数据目录 generated/ 下）；设 0 可关闭自动回传。"
+  },
+  "max_file_mb": {
+    "description": "单个回传文件大小上限（MB）",
+    "type": "int",
+    "default": 30,
+    "hint": "超过此大小的文件不会自动发送。"
+  },
+  "media_base_url": {
+    "description": "文件回传 URL 前缀",
+    "type": "string",
+    "default": "",
+    "hint": "视频/文件通过 AstrBot 文件服务 URL 发送，需填 QQ 协议端（NapCat 所在机器）能访问的 AstrBot WebUI 地址，例如 http://<ASTRBOT_HOST>:6185；图片用 base64 发送不依赖它。留空则回退到全局 callback_api_base。"
   }
 }

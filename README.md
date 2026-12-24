@@ -10,6 +10,8 @@
 - **`/agent` 命令**：管理员显式派任务（`/agent <任务>`、`/agent 只读 <任务>`）
 - **只读 / 写入模式**：`read` 模式以只读沙箱运行；`write` 模式允许修改与执行命令
 - **长任务**：同步等待 95 秒，超时转后台，完成后主动发消息汇报
+- **文件回传**：子代理生成的图片、视频、文档会自动发到 QQ 对话里（见下文「文件回传」）
+- **随 DSH 启停**：DSH 打开时桥接/隧道自动拉起，关掉 DSH 时一起关掉，DSH 在线期间掉线自动重启（见下文「部署」）
 - **仅管理员可用**：`event.is_admin()` 校验
 - **桥接安全**：本机 Node 桥接带 Bearer token、并发/超时限制、危险命令黑名单、审计日志
 - 复用 AstrBot 已配置的 DeepSeek API key（桥接端读取，不进插件配置）
@@ -32,7 +34,7 @@ QQ 管理员 ──> AstrBot 主模型（聊天/判断）
 | 路径 | 说明 |
 |---|---|
 | `main.py` `metadata.yaml` `_conf_schema.json` | AstrBot 插件本体 |
-| `bridge/` | 本机（DSH 所在电脑）的 Node 桥接、隧道脚本、计划任务注册、示例配置与提示词 |
+| `bridge/` | 本机（DSH 所在电脑）的 Node 桥接、生命周期守护 `dsh_agent_keeper.js`、计划任务注册、示例配置与提示词 |
 
 ## 安装插件
 
@@ -46,7 +48,10 @@ QQ 管理员 ──> AstrBot 主模型（聊天/判断）
 | `bridge_token` | 空 | 必须与桥接端 `.runtime/bridge.json` 的 `token` 一致 |
 | `inline_wait_sec` | `95` | 同步等待上限，需小于 AstrBot 的 `tool_call_timeout`（默认 120s） |
 | `task_timeout_sec` | `600` | 后台轮询总超时 |
-| `max_output_chars` | `3500` | 回给模型的输出截断长度 |
+| `reply_max_chars` | `600` | 群里可见回复的最大字符数（超出截断；保持简短） |
+| `max_files` | `6` | 每次自动回传的文件数上限（`0` 关闭回传） |
+| `max_file_mb` | `30` | 单个回传文件大小上限 |
+| `media_base_url` | 空 | 视频/文件回传 URL 前缀：**NapCat 所在机器**能访问的 AstrBot WebUI 地址（如 `http://<ASTRBOT_HOST>:6185`）；图片走 base64 不依赖它 |
 
 ## 本机（DSH 侧）部署
 
@@ -76,11 +81,13 @@ QQ 管理员 ──> AstrBot 主模型（聊天/判断）
    - `<PLUGIN_DIR>/.runtime/deepseek.key`：仅一行 DeepSeek API key
 4. **启动桥接与隧道**
    - 安装 Node 依赖：无需额外依赖（桥接只用 Node 内置模块）
-   - 运行 `bridge/register_windows_tasks.ps1`：注册 `DshBridge` / `DshTunnel` 两个登录自启计划任务并启动
-     - 任务通过 `launch_hidden.vbs` 以**隐藏窗口**运行（没有可见控制台，避免被误关）
-     - 两个 `.bat` 内置**退出自动重启**（3 秒/5 秒重试）；计划任务失败时也会每分钟重试
-     - `DshWatchdog` 每分钟检查桥接（本机 + AstrBot 主机两侧 `health`），异常自动重启桥接/隧道
-   - 或手动：`run_bridge.bat`（桥接，127.0.0.1:8787）与 `tunnel_124.bat`（`ssh -R 127.0.0.1:8787:127.0.0.1:8787 astrbot`）
+   - 运行 `bridge/register_windows_tasks.ps1`：注册 **`DshKeeper`** 登录自启任务并启动（同时移除旧的 DshBridge/DshTunnel/DshWatchdog 任务）
+   - **生命周期与 DSH 绑定**：
+     - 打开 DSH（`DeepSeek Harness.exe`）→ keeper 自动拉起桥接 + 反向 SSH 隧道
+     - 关闭 DSH → keeper 一并结束桥接和隧道（不会留下后台服务）
+     - DSH 在线期间桥接或隧道退出 → keeper 约 2 秒内自动重启
+     - keeper 通过 `wscript` 隐藏运行，子进程用 `windowsHide` 启动：**没有可见控制台，也不会定时闪黑屏**
+   - 手动调试（可选）：`run_bridge.bat`（桥接，127.0.0.1:8787）与 `tunnel_124.bat`（`ssh -R 127.0.0.1:8787:127.0.0.1:8787 astrbot`）；用 keeper 时不要再手动跑，避免端口冲突
 5. **验证**
    - 本机：`curl http://127.0.0.1:8787/health` 应返回 `{"ok":true,...}`
    - AstrBot 主机上：`curl http://127.0.0.1:8787/health` 应同样通（隧道成功）
@@ -106,6 +113,42 @@ DSH 桌面端只在客户端连接时加载会话列表，外部进程新建的�
 - 若希望它们自动归入某个工作区并实时出现，需要额外的 DSH 侧同步插件（本仓库暂未包含）。
 - 桥接的 `dsh_home` 必须与 DSH 桌面端一致（默认 `~/.dsh`），否则会话不会出现在 DSH 里。
 
+## 文件回传（自动把生成物发到 QQ）
+
+子代理是"动手"的执行者，本身没有 QQ 通道；默认情况下插件只把它的**文本输出**回给主模型，
+所以生成的文件只会留在服务器上。v1.1.0 起插件会自动把本次任务生成的文件发到对话里：
+
+1. 子代理把生成物保存到 **`/home/server/astrbot/generated/<任务名>/`**
+   （容器内是 `/AstrBot/data/generated/<任务名>/`；`/home/server/astrbot` 挂载到 `/AstrBot/data`）
+2. 在最终输出里写出**完整路径**，例如：
+   `/home/server/astrbot/generated/christmas_tree_2026/christmas_tree_2026.mp4`
+3. 任务完成后，插件从输出中解析这些路径，筛选**本次任务期间新生成/修改**的文件并发送：
+   - 图片（`.png .jpg .jpeg .gif .webp .bmp`）→ 图片消息（base64，跨主机可用）
+   - 视频（`.mp4 .mov .webm .mkv`）→ 视频消息，通过 AstrBot 文件服务 URL 发送
+   - 文档/音频（`.pdf .zip .docx .xlsx .pptx .txt .md .csv .mp3 .wav ...`）→ 文件消息（URL）
+4. 回传规则/限制：
+   - 只发送 **`generated/` 目录**下、且 mtime 在本次任务时间窗口内的文件（旧文件不会重复发）
+   - 不发送脚本/配置类文件（`.py .sh .js .json .yaml .env` 等），避免把代码或凭据发出去
+   - 默认最多 6 个、单文件 ≤ 30MB（`max_files` / `max_file_mb` 可调；`max_files=0` 关闭）
+   - 仅 `write` 模式启用；`read` 模式只读排查，不回传文件
+5. **视频/文件需要 `media_base_url`**：它们通过 AstrBot 的文件服务 URL（`/api/file/<token>`）发送，
+   QQ 协议端（NapCat 所在机器）必须能访问该地址。填 AstrBot WebUI 的公网/内网可访问地址
+   （如 `http://<ASTRBOT_HOST>:6185`）；图片则是 base64，不依赖这个配置。
+   AstrBot 的 `/api/file/<token>` 无需登录、token 随机且约 15 分钟过期。
+
+若子代理没有把文件放进 `generated/` 或没在输出里写完整路径，就不会被自动发送——需要时在任务里要求它这样做。
+
+## 回复保持简短
+
+群里默认只看「结果」，不看长篇执行报告：
+
+- **子代理侧**（`bridge/preamble.example.txt` 已要求）：最终回复 ≤ 300 字，只写产物路径/管理员要的正文 + 1–3 条注意事项/回滚方式；
+  过程、日志、长清单、完整代码/长文都写进文件，不贴进回复。
+- **插件侧**：`reply_max_chars`（默认 600）会截断群里可见的最终回复；`/agent` 和自动工具调用都走同一格式。
+- **主模型侧**：`dsh_agent` 工具说明要求模型拿到结果后只回 1–3 行（结果/路径 + 注意事项），不复述子代理报告。
+- **产物**：图片/视频/文档（PPT、代码文件等）自动作为附件/文件发到对话，不需要把内容贴成一大段文字。
+- 若某次确实需要完整正文（例如让人把代码/文章直接发出来），在任务里明确说「把完整内容发出来」即可。
+
 ## 安全边界
 
 - 仅 `event.is_admin()` 可用（AstrBot `admins_id` 中的账号）
@@ -117,15 +160,17 @@ DSH 桌面端只在客户端连接时加载会话列表，外部进程新建的�
 - 重启规范：一般用「延迟 30 秒重启」避免打断本次回复；已不可用时才阻塞重启恢复
 - 审计日志：`<PLUGIN_DIR>/.runtime/agent-runs.jsonl`（谁触发、任务、模式、耗时、结果字数、错误）
 - 桥接一次只跑一个任务（队列上限 2），并带 read/write 超时
-- 桥接/隧道以隐藏窗口运行并自动重启；`DshWatchdog` 每分钟巡检，若被意外终止会在 1 分钟内恢复
+- 桥接/隧道只在 DSH 运行期间在线（由 `DshKeeper` 随 DSH 启停并自动重启）；DSH 关闭/电脑关机时子代理不可用
 
 ## 已知限制
 
 - **运行子代理的电脑必须开机且已登录**；关机/断网时子代理不可用（AstrBot 普通聊天不受影响）
+- **DSH 必须保持打开**：关掉 DSH 后桥接/隧道会一起停止（这是设计行为）；重开 DSH 后自动恢复
 - 每次任务消耗 DeepSeek API 额度
 - `write` 模式权限较大，只让可信管理员使用；重要改动前确认已备份
 - 子代理是独立的 DSH 会话（不共享你在 DSH 桌面端当前对话的上下文）
 
 ## 版本
 
+- v1.1.0 — 生成文件自动回传到对话（图片 base64 / 视频与文件走文件服务 URL）；群聊回复默认限长（`reply_max_chars=600`，子代理侧也要求 ≤300 字，只给产物与简短注意事项）；本机生命周期改为 `DshKeeper` 随 DSH 启停（去掉每分钟巡检的定时任务，无黑屏闪烁）
 - v1.0.0 — 首个版本：LLM 工具 + `/agent` 命令、只读/写入模式、长任务后台汇报、桥接与隧道脚本
