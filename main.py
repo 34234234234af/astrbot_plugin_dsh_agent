@@ -30,6 +30,9 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import File as FileComp
 from astrbot.api.message_components import Image as ImageComp
+from astrbot.api.message_components import Node as NodeComp
+from astrbot.api.message_components import Nodes as NodesComp
+from astrbot.api.message_components import Plain as PlainComp
 from astrbot.api.message_components import Video as VideoComp
 from astrbot.api.star import Context, Star, register
 from astrbot.core.star.filter.command import GreedyStr
@@ -57,7 +60,7 @@ PATH_RE = re.compile(
     PLUGIN_NAME,
     "dsh",
     "DSH 远程子代理：管理员可让 DeepSeek Harness 子代理操作 AstrBot 服务器",
-    "1.1.0",
+    "1.2.0",
 )
 class DshAgentPlugin(Star):
     def __init__(self, context: Context, config=None):
@@ -110,6 +113,18 @@ class DshAgentPlugin(Star):
             except Exception:
                 base = ""
         return base.rstrip("/")
+
+    def _group_bundle_enabled(self) -> bool:
+        raw = self._cfg("group_bundle", True)
+        if isinstance(raw, str):
+            return raw.strip().lower() in ("1", "true", "yes", "on", "是")
+        return bool(raw)
+
+    def _group_reply_chars(self) -> int:
+        try:
+            return max(20, min(400, int(self._cfg("group_reply_max_chars", 100))))
+        except Exception:
+            return 100
 
     @staticmethod
     def _is_admin(event: AstrMessageEvent) -> bool:
@@ -287,12 +302,83 @@ class DshAgentPlugin(Star):
                 logger.warning("%s send file %s failed: %s", LOG_TAG, name, exc)
         return sent
 
+    async def _forward_media_component(self, path: str):
+        """Build a forward-node component for one generated file."""
+        ext = os.path.splitext(path)[1].lower()
+        if ext in IMAGE_EXTS:
+            return ImageComp.fromFileSystem(path)
+        url = await self._file_url(path)
+        if not url:
+            return None
+        if ext in VIDEO_EXTS:
+            return VideoComp(file=url)
+        return FileComp(name=os.path.basename(path), url=url)
+
+    async def _send_group_bundle(
+        self, umo: str, files: list[str], output: str, self_id: str
+    ) -> bool:
+        """Pack the summary + deliverables into one merged-forward chat record."""
+        uin = str(self_id or "0")
+        summary = (output or "").strip() or "（子代理未返回文本）"
+        nodes = [NodeComp(content=[PlainComp(summary)], name="DSH 子代理", uin=uin)]
+        for idx, path in enumerate(files, 1):
+            comp = await self._forward_media_component(path)
+            if comp is None:
+                logger.warning(
+                    "%s skip %s in group bundle: no url", LOG_TAG, os.path.basename(path)
+                )
+                continue
+            label = f"产物 {idx}/{len(files)} · {os.path.basename(path)}"[:40]
+            nodes.append(NodeComp(content=[comp], name=label, uin=uin))
+        if len(nodes) <= 1:
+            return False
+        try:
+            ok = await self.context.send_message(
+                umo, MessageChain(chain=[NodesComp(nodes=nodes)])
+            )
+            logger.info("%s group bundle sent ok=%s files=%s", LOG_TAG, ok, len(nodes) - 1)
+            return bool(ok)
+        except Exception as exc:
+            logger.warning("%s group bundle failed: %s", LOG_TAG, exc)
+            return False
+
+    def _group_summary(self, elapsed, output: str, count: int) -> str:
+        """One or two short lines shown outside the merged-forward record."""
+        first = ""
+        for line in (output or "").splitlines():
+            s = line.strip().strip("#*>-` \t")
+            if not s or s.startswith("/") or s.startswith("http"):
+                continue
+            first = s
+            break
+        if len(first) > 42:
+            first = first[:42].rstrip() + "…"
+        pointer = f"{count} 个产物已打包到上方聊天记录"
+        if first:
+            text = f"{first}（{pointer}）"
+        else:
+            text = f"✅ 完成（{elapsed}s），{pointer}"
+        return self._truncate(text, self._group_reply_chars())
+
     async def _deliver_generated(
-        self, umo: str, data: dict, started_at: float, text: str
+        self,
+        umo: str,
+        data: dict,
+        started_at: float,
+        text: str,
+        is_group: bool = False,
+        self_id: str = "",
     ) -> str:
         files = self._extract_generated_files(str(data.get("output") or ""), started_at)
         if not files:
             return text
+        if is_group and self._group_bundle_enabled():
+            output = str(data.get("output") or "")
+            if await self._send_group_bundle(umo, files, output, self_id):
+                return self._group_summary(data.get("elapsed", 0), output, len(files))
+            logger.warning(
+                "%s group bundle failed; falling back to individual files", LOG_TAG
+            )
         sent = await self._send_generated_files(umo, files)
         if sent:
             return text + "\n📎 已自动发送本次生成的文件：" + "、".join(sent)
@@ -306,6 +392,11 @@ class DshAgentPlugin(Star):
         )
         started_at = time.time()
         try:
+            is_group = bool(event.get_group_id())
+            self_id = str(event.get_self_id() or "")
+        except Exception:
+            is_group, self_id = False, ""
+        try:
             data = await self._post_run(event, task, mode)
         except Exception as exc:
             logger.warning("%s bridge error: %s", LOG_TAG, exc)
@@ -315,27 +406,41 @@ class DshAgentPlugin(Star):
             )
         if data.get("pending") or data.get("status") in ("queued", "running"):
             task_id = data.get("task_id", "")
-            self._spawn_followup(event, task_id, started_at, mode)
+            self._spawn_followup(event, task_id, started_at, mode, is_group, self_id)
             return "⏳ 任务运行中，完成后在这里汇报结果。"
         text = self._format(data)
         if mode == "write" and data.get("status") == "done":
             text += await self._health_note()
             text = await self._deliver_generated(
-                event.unified_msg_origin, data, started_at, text
+                event.unified_msg_origin, data, started_at, text, is_group, self_id
             )
         return text
 
     def _spawn_followup(
-        self, event: AstrMessageEvent, task_id: str, started_at: float, mode: str
+        self,
+        event: AstrMessageEvent,
+        task_id: str,
+        started_at: float,
+        mode: str,
+        is_group: bool,
+        self_id: str,
     ) -> None:
         umo = event.unified_msg_origin
         logger.info("%s spawn followup %s umo=%s", LOG_TAG, task_id, umo)
-        task = asyncio.create_task(self._followup(umo, task_id, started_at, mode))
+        task = asyncio.create_task(
+            self._followup(umo, task_id, started_at, mode, is_group, self_id)
+        )
         self._bg.add(task)
         task.add_done_callback(self._bg.discard)
 
     async def _followup(
-        self, umo: str, task_id: str, started_at: float, mode: str
+        self,
+        umo: str,
+        task_id: str,
+        started_at: float,
+        mode: str,
+        is_group: bool,
+        self_id: str,
     ) -> None:
         try:
             data = await self._poll_task(task_id)
@@ -346,7 +451,9 @@ class DshAgentPlugin(Star):
             if data.get("status") == "done":
                 text += await self._health_note()
                 if mode == "write":
-                    text = await self._deliver_generated(umo, data, started_at, text)
+                    text = await self._deliver_generated(
+                        umo, data, started_at, text, is_group, self_id
+                    )
             ok = await self.context.send_message(umo, MessageChain().message(text))
             logger.info("%s followup send %s ok=%s", LOG_TAG, task_id, ok)
         except Exception as exc:

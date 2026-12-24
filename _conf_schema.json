@@ -47,5 +47,17 @@
     "type": "string",
     "default": "",
     "hint": "视频/文件通过 AstrBot 文件服务 URL 发送，需填 QQ 协议端（NapCat 所在机器）能访问的 AstrBot WebUI 地址，例如 http://<ASTRBOT_HOST>:6185；图片用 base64 发送不依赖它。留空则回退到全局 callback_api_base。"
+  },
+  "group_bundle": {
+    "description": "群聊产物打包成聊天记录",
+    "type": "bool",
+    "default": true,
+    "hint": "群聊有产物时，把完整摘要和产物打包成一条合并转发聊天记录，外面只发一两句几十字的摘要；私聊不受影响（仍分别发文件）。"
+  },
+  "group_reply_max_chars": {
+    "description": "群聊打包后的摘要字数上限",
+    "type": "int",
+    "default": 100,
+    "hint": "群聊时聊天记录外只保留这么短的摘要（几十字）。"
   }
 }
