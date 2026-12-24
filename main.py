@@ -32,7 +32,6 @@ from astrbot.api.message_components import File as FileComp
 from astrbot.api.message_components import Image as ImageComp
 from astrbot.api.message_components import Node as NodeComp
 from astrbot.api.message_components import Nodes as NodesComp
-from astrbot.api.message_components import Plain as PlainComp
 from astrbot.api.message_components import Video as VideoComp
 from astrbot.api.star import Context, Star, register
 from astrbot.core.star.filter.command import GreedyStr
@@ -60,7 +59,7 @@ PATH_RE = re.compile(
     PLUGIN_NAME,
     "dsh",
     "DSH 远程子代理：管理员可让 DeepSeek Harness 子代理操作 AstrBot 服务器",
-    "1.2.0",
+    "1.3.0",
 )
 class DshAgentPlugin(Star):
     def __init__(self, context: Context, config=None):
@@ -315,49 +314,61 @@ class DshAgentPlugin(Star):
         return FileComp(name=os.path.basename(path), url=url)
 
     async def _send_group_bundle(
-        self, umo: str, files: list[str], output: str, self_id: str
+        self, umo: str, files: list[str], self_id: str
     ) -> bool:
-        """Pack the summary + deliverables into one merged-forward chat record."""
+        """Pack ONLY the deliverables into one merged-forward chat record.
+
+        No text / summary / paths / filenames are put inside the record, so the
+        group only sees the products themselves.
+        """
         uin = str(self_id or "0")
-        summary = (output or "").strip() or "（子代理未返回文本）"
-        nodes = [NodeComp(content=[PlainComp(summary)], name="DSH 子代理", uin=uin)]
-        for idx, path in enumerate(files, 1):
+        nodes = []
+        for path in files:
             comp = await self._forward_media_component(path)
             if comp is None:
                 logger.warning(
                     "%s skip %s in group bundle: no url", LOG_TAG, os.path.basename(path)
                 )
                 continue
-            label = f"产物 {idx}/{len(files)} · {os.path.basename(path)}"[:40]
-            nodes.append(NodeComp(content=[comp], name=label, uin=uin))
-        if len(nodes) <= 1:
+            nodes.append(NodeComp(content=[comp], name="DSH 子代理", uin=uin))
+        if not nodes:
             return False
         try:
             ok = await self.context.send_message(
                 umo, MessageChain(chain=[NodesComp(nodes=nodes)])
             )
-            logger.info("%s group bundle sent ok=%s files=%s", LOG_TAG, ok, len(nodes) - 1)
+            logger.info("%s group bundle sent ok=%s files=%s", LOG_TAG, ok, len(nodes))
             return bool(ok)
         except Exception as exc:
             logger.warning("%s group bundle failed: %s", LOG_TAG, exc)
             return False
 
-    def _group_summary(self, elapsed, output: str, count: int) -> str:
-        """One or two short lines shown outside the merged-forward record."""
-        first = ""
-        for line in (output or "").splitlines():
-            s = line.strip().strip("#*>-` \t")
-            if not s or s.startswith("/") or s.startswith("http"):
-                continue
-            first = s
-            break
-        if len(first) > 42:
-            first = first[:42].rstrip() + "…"
-        pointer = f"{count} 个产物已打包到上方聊天记录"
-        if first:
-            text = f"{first}（{pointer}）"
-        else:
-            text = f"✅ 完成（{elapsed}s），{pointer}"
+    async def _llm_group_summary(
+        self, umo: str, task: str, output: str, count: int
+    ) -> str:
+        """Let the bot's own chat model write the short group-facing summary."""
+        fallback = f"搞定啦，{count} 个产物已放到上面的聊天记录里，点开看看～"
+        prompt = (
+            "你是 QQ 群里的聊天机器人。管理员刚刚让你办完一件事，产物已经由子代理生成，"
+            "并打包成一条合并转发聊天记录发到群里了（聊天记录里只有产物，没有文字说明）。\n"
+            f"管理员的任务：{task[:300]}\n"
+            f"执行结果（仅供你理解，不要复述、不要贴到群里）：{output[:500]}\n"
+            "请用 1–2 句自然、口语化的中文向管理员汇报（总长不超过 60 字）；"
+            "不要写文件路径、文件名清单或内部细节，不要复述执行过程，不要提子代理或工具，"
+            "也不要写“已打包到聊天记录”这类机械说明，自然说一句“放上面了/点开看”即可。"
+            "只输出要发到群里的那句话本身。"
+        )
+        text = ""
+        try:
+            provider = self.context.get_using_provider(umo=umo)
+            if provider is not None:
+                resp = await provider.text_chat(prompt=prompt, contexts=[])
+                text = str(getattr(resp, "completion_text", "") or "").strip()
+        except Exception as exc:
+            logger.warning("%s group summary llm failed: %s", LOG_TAG, exc)
+        text = text.strip().strip('"“”').replace("\r", " ").replace("\n", " ").strip()
+        if not text or "/" in text or "generated" in text or len(text) > 160:
+            text = fallback
         return self._truncate(text, self._group_reply_chars())
 
     async def _deliver_generated(
@@ -366,16 +377,28 @@ class DshAgentPlugin(Star):
         data: dict,
         started_at: float,
         text: str,
+        task: str = "",
+        via: str = "command",
         is_group: bool = False,
         self_id: str = "",
     ) -> str:
         files = self._extract_generated_files(str(data.get("output") or ""), started_at)
         if not files:
             return text
+        output = str(data.get("output") or "")
         if is_group and self._group_bundle_enabled():
-            output = str(data.get("output") or "")
-            if await self._send_group_bundle(umo, files, output, self_id):
-                return self._group_summary(data.get("elapsed", 0), output, len(files))
+            if await self._send_group_bundle(umo, files, self_id):
+                if via == "tool":
+                    # The main model writes the group-facing reply itself.
+                    return (
+                        f"【群聊产物已打包】{len(files)} 个产物已放进一条合并转发聊天记录发到群里"
+                        "（聊天记录里只有产物本身，没有文字/路径）。\n"
+                        f"子代理结果参考（仅供你理解，不要复述、不要贴到群里）：{output}\n"
+                        "请用 1–2 句自然口语化的中文向管理员汇报结果（总长 ≤60 字）；"
+                        "不要写文件路径、文件名清单、执行过程或注意事项长清单，不要提子代理/工具。"
+                        "只输出要发到群里的那句话。"
+                    )
+                return await self._llm_group_summary(umo, task, output, len(files))
             logger.warning(
                 "%s group bundle failed; falling back to individual files", LOG_TAG
             )
@@ -384,7 +407,9 @@ class DshAgentPlugin(Star):
             return text + "\n📎 已自动发送本次生成的文件：" + "、".join(sent)
         return text
 
-    async def _run(self, event: AstrMessageEvent, task: str, mode: str) -> str:
+    async def _run(
+        self, event: AstrMessageEvent, task: str, mode: str, via: str = "command"
+    ) -> str:
         mode = (
             "read"
             if str(mode).strip().lower() in ("read", "readonly", "read-only", "只读")
@@ -406,13 +431,16 @@ class DshAgentPlugin(Star):
             )
         if data.get("pending") or data.get("status") in ("queued", "running"):
             task_id = data.get("task_id", "")
-            self._spawn_followup(event, task_id, started_at, mode, is_group, self_id)
+            self._spawn_followup(
+                event, task_id, started_at, mode, is_group, self_id, task, via
+            )
             return "⏳ 任务运行中，完成后在这里汇报结果。"
         text = self._format(data)
         if mode == "write" and data.get("status") == "done":
             text += await self._health_note()
             text = await self._deliver_generated(
-                event.unified_msg_origin, data, started_at, text, is_group, self_id
+                event.unified_msg_origin, data, started_at, text,
+                task=task, via=via, is_group=is_group, self_id=self_id,
             )
         return text
 
@@ -424,14 +452,18 @@ class DshAgentPlugin(Star):
         mode: str,
         is_group: bool,
         self_id: str,
+        task: str = "",
+        via: str = "command",
     ) -> None:
         umo = event.unified_msg_origin
         logger.info("%s spawn followup %s umo=%s", LOG_TAG, task_id, umo)
-        task = asyncio.create_task(
-            self._followup(umo, task_id, started_at, mode, is_group, self_id)
+        bg_task = asyncio.create_task(
+            self._followup(
+                umo, task_id, started_at, mode, is_group, self_id, task, via
+            )
         )
-        self._bg.add(task)
-        task.add_done_callback(self._bg.discard)
+        self._bg.add(bg_task)
+        bg_task.add_done_callback(self._bg.discard)
 
     async def _followup(
         self,
@@ -441,6 +473,8 @@ class DshAgentPlugin(Star):
         mode: str,
         is_group: bool,
         self_id: str,
+        task: str = "",
+        via: str = "command",
     ) -> None:
         try:
             data = await self._poll_task(task_id)
@@ -452,7 +486,8 @@ class DshAgentPlugin(Star):
                 text += await self._health_note()
                 if mode == "write":
                     text = await self._deliver_generated(
-                        umo, data, started_at, text, is_group, self_id
+                        umo, data, started_at, text,
+                        task=task, via="followup", is_group=is_group, self_id=self_id,
                     )
             ok = await self.context.send_message(umo, MessageChain().message(text))
             logger.info("%s followup send %s ok=%s", LOG_TAG, task_id, ok)
@@ -478,7 +513,7 @@ class DshAgentPlugin(Star):
         task = (task or "").strip()
         if not task:
             return "请提供任务描述。"
-        return await self._run(event, task, mode)
+        return await self._run(event, task, mode, via="tool")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     # This deployment has wake_prefix=[] (no automatic "/" stripping), so
@@ -503,5 +538,5 @@ class DshAgentPlugin(Star):
         if not task_str:
             yield event.plain_result("请提供任务描述。")
             return
-        result = await self._run(event, task_str, mode)
+        result = await self._run(event, task_str, mode, via="command")
         yield event.plain_result(result)
